@@ -37,6 +37,19 @@ const { checkHouseholdEligibility, isSurveyRecent } = require('../src/eligibilit
 jest.mock('../src/api');
 const { fetchHouseholdsPage, fetchEnrollmentStatus } = require('../src/api');
 
+// Mock sleep so circuit breaker tests don't actually wait 60s — we only
+// need to assert it was *called*, not that real time passed.
+jest.mock('../src/sleep', () => ({ sleep: jest.fn().mockResolvedValue(undefined) }));
+const { sleep } = require('../src/sleep');
+
+/**
+ * Builds an error shaped like the one api.js throws for a rate-limited
+ * Supérate response (status 429 attached).
+ */
+function rateLimitError(cedula) {
+  return Object.assign(new Error(`Superate error for cedula ${cedula}: HTTP 429`), { status: 429 });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,6 +242,155 @@ describe('checkHouseholdEligibility — error isolation', () => {
 
     expect(eligible).toHaveLength(1);
     expect(failed).toHaveLength(2);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TEST SUITE 2B: Rate limit handling (circuit breaker + retry sweep)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('checkHouseholdEligibility — Supérate rate limit handling', () => {
+
+  test('3 consecutive 429s trip the circuit breaker and pause the batch', async () => {
+    const households = [
+      makeHousehold('001-0000001-1'),
+      makeHousehold('001-0000002-2'),
+      makeHousehold('001-0000003-3'),
+      makeHousehold('001-0000004-4'),
+    ];
+    mockSinglePage(households);
+
+    fetchEnrollmentStatus
+      .mockRejectedValueOnce(rateLimitError('001-0000001-1'))
+      .mockRejectedValueOnce(rateLimitError('001-0000002-2'))
+      .mockRejectedValueOnce(rateLimitError('001-0000003-3'))
+      // retry sweep picks these 3 back up after the breaker trips —
+      // simulate the quota having recovered by then
+      .mockResolvedValueOnce({ cedula: '001-0000004-4', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000001-1', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000002-2', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000003-3', enrollment_status: 'not_enrolled' });
+
+    const { eligible, failed, retryAttempted, escalated } = await checkHouseholdEligibility({
+      poverty_index_max: 0.50,
+      max_survey_age_months: 18
+    });
+
+    // Breaker tripped exactly once, pausing for the full cooldown window
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(60_000);
+
+    // All 4 ultimately succeeded (3 via the end-of-run retry sweep)
+    expect(eligible).toHaveLength(4);
+    expect(failed).toHaveLength(0);
+
+    // The 3 that went through the sweep are all in retryAttempted (audit trail)
+    expect(retryAttempted).toHaveLength(3);
+    // None ended up in the production support queue — all recovered
+    expect(escalated).toHaveLength(0);
+  });
+
+  test('a success in between 429s resets the counter and never trips the breaker', async () => {
+    const households = [
+      makeHousehold('001-0000001-1'),
+      makeHousehold('001-0000002-2'),
+      makeHousehold('001-0000003-3'),
+      makeHousehold('001-0000004-4'),
+      makeHousehold('001-0000005-5'),
+    ];
+    mockSinglePage(households);
+
+    fetchEnrollmentStatus
+      .mockRejectedValueOnce(rateLimitError('001-0000001-1'))
+      .mockRejectedValueOnce(rateLimitError('001-0000002-2'))
+      .mockResolvedValueOnce({ cedula: '001-0000003-3', enrollment_status: 'not_enrolled' })
+      .mockRejectedValueOnce(rateLimitError('001-0000004-4'))
+      .mockRejectedValueOnce(rateLimitError('001-0000005-5'))
+      // retry sweep for the 4 that ended up rate-limited
+      .mockResolvedValueOnce({ cedula: '001-0000001-1', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000002-2', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000004-4', enrollment_status: 'not_enrolled' })
+      .mockResolvedValueOnce({ cedula: '001-0000005-5', enrollment_status: 'not_enrolled' });
+
+    await checkHouseholdEligibility({ poverty_index_max: 0.50, max_survey_age_months: 18 });
+
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  test('a household rate-limited during the main loop recovers in the end-of-run retry sweep', async () => {
+    const households = [makeHousehold('001-0000001-1')];
+    mockSinglePage(households);
+
+    fetchEnrollmentStatus
+      .mockRejectedValueOnce(rateLimitError('001-0000001-1'))
+      .mockResolvedValueOnce({ cedula: '001-0000001-1', enrollment_status: 'not_enrolled' });
+
+    const { eligible, failed, retryAttempted, escalated } = await checkHouseholdEligibility({
+      poverty_index_max: 0.50,
+      max_survey_age_months: 18
+    });
+
+    expect(fetchEnrollmentStatus).toHaveBeenCalledTimes(2);
+    expect(eligible).toHaveLength(1);
+    expect(eligible[0].cedula).toBe('001-0000001-1');
+    expect(failed).toHaveLength(0);
+
+    // Audit trail: shows this household went through the sweep
+    expect(retryAttempted).toHaveLength(1);
+    expect(retryAttempted[0].cedula).toBe('001-0000001-1');
+    expect(retryAttempted[0].originalError).toContain('429');
+    // Recovered — not escalated to production support
+    expect(escalated).toHaveLength(0);
+  });
+
+  test('a household still rate-limited after the retry sweep goes to escalated, not failed', async () => {
+    const households = [makeHousehold('001-0000001-1')];
+    mockSinglePage(households);
+
+    fetchEnrollmentStatus.mockRejectedValue(rateLimitError('001-0000001-1'));
+
+    const { eligible, failed, retryAttempted, escalated } = await checkHouseholdEligibility({
+      poverty_index_max: 0.50,
+      max_survey_age_months: 18
+    });
+
+    expect(eligible).toHaveLength(0);
+
+    // Moved OUT of failed — escalated has its own dedicated collection
+    expect(failed).toHaveLength(0);
+
+    // In the audit trail
+    expect(retryAttempted).toHaveLength(1);
+    expect(retryAttempted[0].cedula).toBe('001-0000001-1');
+
+    // In the production support queue for Miguel's alternate workflow
+    // Shape: full household data from SIUBEN + the last error
+    expect(escalated).toHaveLength(1);
+    expect(escalated[0].cedula).toBe('001-0000001-1');
+    expect(escalated[0].error).toContain('429');
+    expect(escalated[0].household_id).toBeDefined();
+    // internal `household` field used by the sweep must not leak on other entries
+    expect(escalated[0].household).toBeUndefined();
+  });
+
+  test('a non-429 failure does not engage the circuit breaker or the retry sweep', async () => {
+    // Regression check: this mirrors the existing 503 test above, confirming
+    // the new rate-limit machinery doesn't change behavior for other errors.
+    const households = [makeHousehold('001-0000001-1')];
+    mockSinglePage(households);
+
+    fetchEnrollmentStatus.mockRejectedValueOnce(new Error('Superate error for cedula 001-0000001-1: HTTP 503'));
+
+    const { failed } = await checkHouseholdEligibility({
+      poverty_index_max: 0.50,
+      max_survey_age_months: 18
+    });
+
+    expect(sleep).not.toHaveBeenCalled();
+    expect(failed).toHaveLength(1);
+    expect(failed[0].reason).toBe('superate_check_failed');
+    // Only the original call — no retry sweep attempt for non-rate-limit failures
+    expect(fetchEnrollmentStatus).toHaveBeenCalledTimes(1);
   });
 });
 

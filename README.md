@@ -33,9 +33,13 @@ Households with `enrolled` or `pending` status are excluded — they are already
 eligibility-check/
 ├── src/
 │   ├── api.js           ← HTTP client functions for SIUBEN and Supérate
-│   └── eligibility.js   ← Core business logic and main entry point
+│   ├── eligibility.js   ← Core business logic and main entry point
+│   ├── retry.js         ← Generic retry-with-backoff helper
+│   └── sleep.js         ← Tiny delay helper (mocked in tests)
 ├── tests/
-│   └── eligibility.test.js  ← Jest test suite (10 tests)
+│   ├── api.test.js          ← Retry/backoff behavior (mocks fetch)
+│   └── eligibility.test.js  ← Jest test suite for business logic
+├── RATE_LIMITING.md     ← Design notes for Supérate 429 handling
 └── package.json
 ```
 
@@ -72,8 +76,8 @@ npm run test:verbose
 
 **Expected output:**
 ```
-Test Suites: 1 passed, 1 total
-Tests:       10 passed, 10 total
+Test Suites: 2 passed, 2 total
+Tests:       20 passed, 20 total
 ```
 
 ---
@@ -107,13 +111,14 @@ Total pages are calculated from the `total` field returned by SIUBEN on the firs
 API calls (`api.js`) are separated from business logic (`eligibility.js`). This makes the code testable without real HTTP calls — Jest mocks the API module entirely, so tests run offline, fast, and with controlled data.
 
 **Note on rate limiting**
-Rate limiting is handled at the workflow orchestration layer (Exercise 1), not in this function. This function focuses on correctness and error handling.
+Supérate's HTTP 429 responses are handled directly in this codebase: `api.js` retries individual requests with exponential backoff, and `eligibility.js` adds a circuit breaker that pauses the batch if several households in a row stay rate-limited, plus a retry sweep at the end of the run for any that are still stuck. See [RATE_LIMITING.md](RATE_LIMITING.md) for the full design and rationale. Bulk SIUBEN pagination rate limiting is still primarily a workflow-orchestration concern (Exercise 1), though `fetchHouseholdsPage` benefits from the same retry helper.
 
 ---
 
 ## Testing strategy
 
-Tests mock the API layer using `jest.mock('./src/api')` — no real HTTP calls are made.
+`eligibility.test.js` mocks the API layer using `jest.mock('./src/api')` — no real HTTP calls are made.
+`api.test.js` mocks `global.fetch` directly instead, so the real retry/backoff logic inside `api.js` actually runs.
 
 | Test | What it verifies |
 |------|-----------------|
@@ -125,6 +130,14 @@ Tests mock the API layer using `jest.mock('./src/api')` — no real HTTP calls a
 | multiple failures collected | All failed records tracked, none lost |
 | outdated survey excluded and tracked | Skipped array populated for MAP follow-up |
 | pagination uses total field | Dynamic page count, never hardcoded |
+| 3 consecutive 429s trip the circuit breaker | Batch pauses 60s instead of hammering an exhausted quota |
+| success resets the consecutive 429 counter | Breaker doesn't over-trigger on isolated failures |
+| rate-limited household recovers in retry sweep | Households aren't lost to a transient quota hit within the same run |
+| still rate-limited after sweep stays in `failed` | Genuinely exhausted quota still surfaces for the MAP report |
+| non-429 failure skips breaker/sweep | Regression check — other errors behave as before |
+| api.js retries 429 then succeeds | Per-request backoff absorbs isolated rate limit hits |
+| api.js gives up after retries exhausted | `error.status` propagates so callers can tell a 429 apart from a real failure |
+| api.js does not retry non-retryable errors | Retrying a 400 would be pointless — fails fast |
 | isSurveyRecent — recent date | Unit test for date comparison logic |
 | isSurveyRecent — old date | Unit test for date comparison logic |
 
